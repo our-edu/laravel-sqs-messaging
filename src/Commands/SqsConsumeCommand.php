@@ -40,6 +40,19 @@ class SqsConsumeCommand extends Command
     private const VALIDATION_ERROR_THRESHOLD = 0.01; // 1%
     private const TRANSIENT_ERROR_THRESHOLD = 0.10; // 10%
 
+    // Processing claim: how long a consumer owns an event before another may take it over
+    private const PROCESSING_TTL_SECONDS = 300;
+    // When another consumer holds the claim, hide the message until the claim expires
+    private const HELD_MESSAGE_MIN_DELAY_SECONDS = 30;
+    private const HELD_MESSAGE_DELAY_PADDING_SECONDS = 5;
+
+    private const RELEASE_IF_OWNER_SCRIPT = <<<'LUA'
+if redis.call('get', KEYS[1]) == ARGV[1] then
+    return redis.call('del', KEYS[1])
+end
+return 0
+LUA;
+
     // Track error counts for rate calculation
     private int $totalProcessed = 0;
     private int $validationErrors = 0;
@@ -125,6 +138,7 @@ class SqsConsumeCommand extends Command
 
         $idempotencyKey = null;
         $eventType = null;
+        $processingOwner = null;
 
         try {
             // Step 1: Decode JSON
@@ -170,24 +184,26 @@ class SqsConsumeCommand extends Command
             $payload = MessageEnvelope::unwrap($body);
             $idempotencyKey = $body['idempotency_key'];
 
-            // Step 3: Idempotency Check
-            if ($this->isAlreadyProcessed($idempotencyKey) || $this->isAlreadyProcessing($idempotencyKey) ) {
-                Log::error('Duplicate message detected, skipping', [
-                    'queue' => $queue,
-                    'idempotency_key' => $idempotencyKey,
-                    'payload' => $payload,
-                    'event_type' => $eventType,
-                    'receive_count' => $receiveCount,
-                ]);
-
-                // Delete duplicate message
-                $consumer->deleteMessage($receiptHandle);
-                $this->recordMetrics($eventType, 'success');
+            // Step 3: Idempotency check - an event that is already processed is acknowledged
+            if ($this->isAlreadyProcessed($idempotencyKey)) {
+                $this->acknowledgeDuplicate($consumer, $receiptHandle, $queue, $idempotencyKey, $payload, $eventType, $receiveCount);
                 return;
             }
 
-            // Step 4: Mark as processing (with TTL to handle crashes)
-            $this->markAsProcessing($idempotencyKey);
+            // Step 4: Claim the event atomically (SET NX EX). When another consumer holds the
+            // claim, the message is NOT deleted: it is hidden until the claim expires, so it is
+            // retried if that consumer was killed before finishing.
+            $processingOwner = $this->claimProcessing($idempotencyKey);
+            if ($processingOwner === null) {
+                $this->deferHeldMessage($consumer, $receiptHandle, $queue, $idempotencyKey, $eventType, $receiveCount);
+                return;
+            }
+
+            // Another consumer may have finished between the check above and the claim
+            if ($this->isAlreadyProcessed($idempotencyKey)) {
+                $this->acknowledgeDuplicate($consumer, $receiptHandle, $queue, $idempotencyKey, $payload, $eventType, $receiveCount);
+                return;
+            }
 
             // Step 5: Extend visibility timeout for long-running events
             $longRunningEvents = config('sqs.long_running_events', []);
@@ -247,9 +263,11 @@ class SqsConsumeCommand extends Command
                 throw new \RuntimeException("Listener {$listenerClass} does not have handle method");
             }
 
-            // Step 7: Success - Mark as processed and acknowledge
+            // Step 7: Success - Mark as processed, release the claim and acknowledge
             $this->totalProcessed++;
             $this->markAsProcessed($idempotencyKey, $eventType);
+            $this->releaseProcessing($idempotencyKey, $processingOwner);
+            $processingOwner = null;
             $consumer->deleteMessage($receiptHandle);
 
             $this->recordMetrics($eventType, 'success');
@@ -264,11 +282,6 @@ class SqsConsumeCommand extends Command
                     'payload' => $payload,
                 ]);
         } catch (\Throwable $e) {
-            // Remove processing lock
-            if ($idempotencyKey) {
-                $this->removeProcessingLock($idempotencyKey);
-            }
-
             // Classify and handle error
             $this->totalProcessed++;
 
@@ -321,6 +334,12 @@ class SqsConsumeCommand extends Command
                 $this->recordMetrics($eventType ?? 'unknown', 'transient_error');
                 // Don't delete - let it retry (safer approach)
             }
+        } finally {
+            // Release our own claim on every path that did not finish the event
+            // (errors, unmapped events, duplicates found after the claim)
+            if ($idempotencyKey !== null && $processingOwner !== null) {
+                $this->releaseProcessingQuietly($idempotencyKey, $processingOwner);
+            }
         }
     }
 
@@ -336,27 +355,127 @@ class SqsConsumeCommand extends Command
             ->where('idempotency_key', $idempotencyKey)
             ->exists();
     }
-    private function isAlreadyProcessing(string $idempotencyKey): bool
+    /**
+     * Claim the event for this consumer with one atomic SET NX EX.
+     * Returns the owner token on success, null when another consumer holds the claim.
+     */
+    private function claimProcessing(string $idempotencyKey): ?string
     {
-        // Check Redis first (fast path)
-        if (Redis::exists("sqs:processing:{$idempotencyKey}")) {
-            return true;
-        }
-        return  false;
+        $owner = $this->newProcessingOwner();
+
+        $claimed = Redis::set(
+            $this->processingKey($idempotencyKey),
+            $owner,
+            'EX',
+            self::PROCESSING_TTL_SECONDS,
+            'NX'
+        );
+
+        // phpredis returns true/false, predis returns a Status object or null
+        return $claimed ? $owner : null;
     }
 
-    private function markAsProcessing(string $idempotencyKey): void
+    /**
+     * Release the claim only if this consumer still owns it, so a consumer whose claim
+     * expired can never remove a claim that another consumer took afterwards.
+     */
+    private function releaseProcessing(string $idempotencyKey, string $owner): void
     {
-        // Set with 5-minute TTL to handle crashes
-        Redis::setex("sqs:processing:{$idempotencyKey}", 300, now()->toIso8601String());
+        Redis::eval(self::RELEASE_IF_OWNER_SCRIPT, 1, $this->processingKey($idempotencyKey), $owner);
+    }
+
+    private function releaseProcessingQuietly(string $idempotencyKey, string $owner): void
+    {
+        try {
+            $this->releaseProcessing($idempotencyKey, $owner);
+        } catch (\Throwable $e) {
+            // The claim expires on its own after PROCESSING_TTL_SECONDS
+            Log::error('Failed to release SQS processing claim', [
+                'idempotency_key' => $idempotencyKey,
+                'error' => $e->getMessage(),
+            ]);
+        }
+    }
+
+    /**
+     * Another consumer holds the claim: hide the message until the claim expires instead of
+     * deleting it. If that consumer finishes, the next receive sees "already processed" and
+     * deletes it; if it was killed, the claim expires and the next receive processes it.
+     */
+    private function deferHeldMessage(
+        SQSConsumer $consumer,
+        string $receiptHandle,
+        string $queue,
+        string $idempotencyKey,
+        string $eventType,
+        int $receiveCount
+    ): void {
+        $delay = $this->heldMessageDelay($idempotencyKey);
+
+        Log::warning('Message is being processed by another consumer, retrying later', [
+            'queue' => $queue,
+            'idempotency_key' => $idempotencyKey,
+            'event_type' => $eventType,
+            'receive_count' => $receiveCount,
+            'retry_in_seconds' => $delay,
+        ]);
+
+        $consumer->changeVisibilityTimeout($receiptHandle, $delay);
+        $this->recordMetrics($eventType, 'deferred');
+    }
+
+    private function heldMessageDelay(string $idempotencyKey): int
+    {
+        $ttl = (int) Redis::ttl($this->processingKey($idempotencyKey));
+
+        // -2: the claim disappeared meanwhile, -1: a claim without expiry (should not happen)
+        if ($ttl <= 0) {
+            return $ttl === -1 ? self::PROCESSING_TTL_SECONDS : self::HELD_MESSAGE_MIN_DELAY_SECONDS;
+        }
+
+        return min(
+            max($ttl + self::HELD_MESSAGE_DELAY_PADDING_SECONDS, self::HELD_MESSAGE_MIN_DELAY_SECONDS),
+            self::PROCESSING_TTL_SECONDS + self::HELD_MESSAGE_DELAY_PADDING_SECONDS
+        );
+    }
+
+    private function acknowledgeDuplicate(
+        SQSConsumer $consumer,
+        string $receiptHandle,
+        string $queue,
+        string $idempotencyKey,
+        mixed $payload,
+        string $eventType,
+        int $receiveCount
+    ): void {
+        Log::error('Duplicate message detected, skipping', [
+            'queue' => $queue,
+            'idempotency_key' => $idempotencyKey,
+            'payload' => $payload,
+            'event_type' => $eventType,
+            'receive_count' => $receiveCount,
+        ]);
+
+        // Already processed - delete the duplicate
+        $consumer->deleteMessage($receiptHandle);
+        $this->recordMetrics($eventType, 'success');
+    }
+
+    private function processingKey(string $idempotencyKey): string
+    {
+        return "sqs:processing:{$idempotencyKey}";
+    }
+
+    private function newProcessingOwner(): string
+    {
+        return sprintf('%s:%d:%s', gethostname() ?: 'unknown', getmypid() ?: 0, bin2hex(random_bytes(8)));
     }
 
     private function markAsProcessed(string $idempotencyKey, string $eventType): void
     {
-        // Remove processing lock
-        Redis::del("sqs:processing:{$idempotencyKey}");
-
-        // Mark as processed for 7 days (longer than message retention)
+        // Mark as processed for 7 days (longer than message retention).
+        // The processing claim is released by the caller only after this is written,
+        // so a duplicate can never find neither key.
         Redis::setex("sqs:processed:{$idempotencyKey}", 86400 * 7, now()->toIso8601String());
 
         // Also write to database for durability (optional but recommended)
@@ -366,11 +485,6 @@ class SqsConsumeCommand extends Command
             'service' => config('app.name', 'payment-service'),
             'processed_at' => now(),
         ]);
-    }
-
-    private function removeProcessingLock(string $idempotencyKey): void
-    {
-        Redis::del("sqs:processing:{$idempotencyKey}");
     }
 
     private function isTransientError(\Throwable $e): bool
