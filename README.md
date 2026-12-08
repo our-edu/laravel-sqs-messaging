@@ -342,6 +342,18 @@ MESSAGING_FALLBACK_TO_RABBITMQ=true  # Enable fallback to resolve other projects
 
 For detailed production deployment guide, see `DEPLOYMENT.md`.
 
+## Running the package tests
+
+The consumer tests talk to a real Redis (the atomic claim and the owner-checked release are what they check) and use an in-memory SQLite database and a fake SQS client.
+
+```bash
+composer install
+REDIS_TEST_PORT=6379 REDIS_TEST_CLIENT=predis vendor/bin/phpunit
+REDIS_TEST_PORT=6379 REDIS_TEST_CLIENT=phpredis vendor/bin/phpunit
+```
+
+The tests use Redis database 15 and flush it. Point `REDIS_TEST_HOST`/`REDIS_TEST_PORT` at a Redis you can throw away.
+
 ## Requirements
 
 - PHP ^8.1

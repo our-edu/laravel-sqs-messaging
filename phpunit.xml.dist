@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<phpunit xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:noNamespaceSchemaLocation="vendor/phpunit/phpunit/phpunit.xsd"
+         bootstrap="vendor/autoload.php"
+         colors="true">
+    <testsuites>
+        <testsuite name="Package">
+            <directory>tests</directory>
+        </testsuite>
+    </testsuites>
+    <php>
+        <!-- The consumer tests need a real Redis: SET NX EX and the release script are what is tested -->
+        <env name="REDIS_TEST_HOST" value="127.0.0.1"/>
+        <env name="REDIS_TEST_PORT" value="6379"/>
+        <env name="REDIS_TEST_CLIENT" value="predis"/>
+    </php>
+</phpunit>
