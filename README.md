@@ -347,6 +347,9 @@ For detailed production deployment guide, see `DEPLOYMENT.md`.
 The consumer tests talk to a real Redis (the atomic claim and the owner-checked release are what they check) and use an in-memory SQLite database and a fake SQS client.
 
 ```bash
+# Composer >= 2.9 blocks every Laravel 9/10/11 dev dependency that has a security advisory;
+# turn that off locally (do not commit the change)
+composer config policy.advisories.block false
 composer install
 REDIS_TEST_PORT=6379 REDIS_TEST_CLIENT=predis vendor/bin/phpunit
 REDIS_TEST_PORT=6379 REDIS_TEST_CLIENT=phpredis vendor/bin/phpunit
